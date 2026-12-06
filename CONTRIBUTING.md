@@ -52,7 +52,7 @@ python3 eng/smoke-test-tool.py artifacts
 ### Running Tests
 
 ```bash
-dotnet test SBOM.Licenses.sln -c Release
+dotnet test SBOM.Licenses.slnx -c Release
 ```
 
 ### Testing Your Changes

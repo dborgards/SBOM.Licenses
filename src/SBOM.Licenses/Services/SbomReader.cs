@@ -36,8 +36,26 @@ internal static class SbomReader
         }
         else if (isSpdx)
         {
-            foreach (var package in Array(root, "packages"))
-                results.Add(ReadSpdx(package));
+            var packages = Array(root, "packages").ToArray();
+            var described = Array(root, "documentDescribes").Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null)
+                .OfType<string>().ToHashSet(StringComparer.Ordinal);
+            var documentId = Text(root, "SPDXID");
+            if (documentId is not null)
+            {
+                foreach (var relationship in Array(root, "relationships"))
+                {
+                    if (Text(relationship, "spdxElementId") == documentId &&
+                        Text(relationship, "relationshipType") == "DESCRIBES" &&
+                        Text(relationship, "relatedSpdxElement") is { } related)
+                        described.Add(related);
+                }
+            }
+
+            // DESCRIBES may identify a package that is itself the intended export. Only set
+            // aside the single, explicit, non-PURL product subject when there are other rows.
+            var subject = packages.Length > 1 && described.Count == 1 ? described.Single() : null;
+            foreach (var package in packages)
+                results.Add(ReadSpdx(package, subject));
         }
         else
             throw new InvalidDataException("Supported formats: CycloneDX JSON and SPDX 2.x JSON.");
@@ -51,15 +69,19 @@ internal static class SbomReader
         var licenses = Array(component, "licenses").ToArray();
         var refs = Array(component, "externalReferences").ToArray();
         string? FindRef(string type) => refs.Where(r => Is(Text(r, "type"), type)).Select(r => Text(r, "url")).FirstOrDefault();
+        var namesArchive = Array(component, "properties").Any(p =>
+            Text(p, "name") == "bsi:component:filename" &&
+            Text(p, "value")?.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase) == true);
         results.Add(new SbomComponent(Text(component, "name"), Text(component, "version"), Text(component, "purl"), Text(component, "bom-ref"),
             licenses.Select(l => Text(l, "expression") ?? Text(Property(l, "license"), "id") ?? Text(Property(l, "license"), "name"))
                 .OfType<string>().ToArray(),
-            FindRef("license") ?? licenses.Select(l => Text(Property(l, "license"), "url")).OfType<string>().FirstOrDefault(), FindRef("vcs")));
+            FindRef("license") ?? licenses.Select(l => Text(Property(l, "license"), "url")).OfType<string>().FirstOrDefault(), FindRef("vcs"),
+            ReadDigests(Array(component, "hashes"), "alg", "content"), namesArchive));
         foreach (var child in Array(component, "components"))
             ReadCycloneDx(child, results, token);
     }
 
-    private static SbomComponent ReadSpdx(JsonElement package)
+    private static SbomComponent ReadSpdx(JsonElement package, string? subject)
     {
         RequireObject(package);
         var refs = Array(package, "externalRefs").ToArray();
@@ -74,8 +96,14 @@ internal static class SbomReader
             licenses = Array(package, "licenseInfoFromFiles")
                 .Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString())
                 .OfType<string>().Where(s => !Is(s, "NOASSERTION") && !Is(s, "NONE")).Distinct().ToArray();
-        return new SbomComponent(Text(package, "name"), Text(package, "versionInfo"), purl, Text(package, "SPDXID"), licenses, null, vcs);
+        var reference = Text(package, "SPDXID");
+        var isSubject = subject is not null && subject == reference && purl is null;
+        return new SbomComponent(Text(package, "name"), Text(package, "versionInfo"), purl, reference, licenses, null, vcs,
+            ReadDigests(Array(package, "checksums"), "algorithm", "checksumValue"), IsDocumentSubject: isSubject);
     }
+
+    private static ComponentDigest[] ReadDigests(IEnumerable<JsonElement> items, string algorithmName, string valueName) =>
+        items.Select(item => new ComponentDigest(Text(item, algorithmName) ?? string.Empty, Text(item, valueName) ?? string.Empty)).ToArray();
 
     private static bool Is(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static void RequireObject(JsonElement value)

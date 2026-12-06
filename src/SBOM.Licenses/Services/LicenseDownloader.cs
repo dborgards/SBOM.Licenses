@@ -13,7 +13,7 @@ namespace SBOM.Licenses.Services;
 
 internal sealed record EvidenceFile(string Source, byte[] Content);
 internal sealed record LicenseResolution(string Status, string? Source = null, string? PackageSha256 = null,
-    string? Expression = null, IReadOnlyList<EvidenceFile>? Files = null, string? Reason = null);
+    string? Expression = null, IReadOnlyList<EvidenceFile>? Files = null, string? Reason = null, string? ArchiveDigestStatus = null);
 
 internal sealed class LicenseDownloader(LicenseDownloaderConfig config, ArtifactHttpClient http, PackageSource packages, SpdxTexts spdx)
 {
@@ -34,14 +34,17 @@ internal sealed class LicenseDownloader(LicenseDownloaderConfig config, Artifact
             {
                 using var stream = artifact.Content;
                 var hash = Convert.ToHexString(SHA256.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length))).ToLowerInvariant();
+                var digest = CheckArchiveDigests(component, stream, hash);
+                if (digest.Error is not null)
+                    return new("unresolved", artifact.Source, hash, Reason: digest.Error, ArchiveDigestStatus: "mismatch");
                 try
                 {
-                    return await ExtractAsync(stream, package, artifact.Source, hash, token);
+                    return (await ExtractAsync(stream, package, artifact.Source, hash, token)) with { ArchiveDigestStatus = digest.Status };
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or HttpRequestException or
                     XmlException or NuGetLicenseExpressionParsingException or DecoderFallbackException)
                 {
-                    return new("unresolved", artifact.Source, hash, Reason: ex.Message);
+                    return new("unresolved", artifact.Source, hash, Reason: ex.Message, ArchiveDigestStatus: digest.Status);
                 }
             }
         }
@@ -54,6 +57,35 @@ internal sealed class LicenseDownloader(LicenseDownloaderConfig config, Artifact
         return new("unresolved", Reason: identityError ?? (package?.Inferred == true && config.Strict
             ? "Strict mode requires an explicit NuGet PURL."
             : "No exact package available from the enabled sources."));
+    }
+
+    private (string Status, string? Error) CheckArchiveDigests(SbomComponent component, MemoryStream stream, string sha256)
+    {
+        if (component.Digests is not { Count: > 0 } declared)
+            return ("not-provided", null);
+        // A generic component hash can describe a DLL rather than the NuGet archive.
+        if (!component.IdentifiesNuGetArchive && !config.AssumeComponentHashesAreNuGetArchiveDigests)
+            return ("scope-not-verified", null);
+
+        string? sha512 = null;
+        var checkedCount = 0;
+        foreach (var digest in declared)
+        {
+            var name = digest.Algorithm.ToUpperInvariant();
+            var observed = name switch
+            {
+                "SHA-256" or "SHA256" => sha256,
+                "SHA-512" or "SHA512" => sha512 ??= Convert.ToHexString(
+                    SHA512.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length))),
+                _ => null
+            };
+            if (observed is null)
+                continue;
+            if (!observed.Equals(digest.Value, StringComparison.OrdinalIgnoreCase))
+                return ("mismatch", $"NuGet archive digest does not match the SBOM ({name}).");
+            checkedCount++;
+        }
+        return (checkedCount == 0 ? "unsupported" : "matched", null);
     }
 
     private async Task<LicenseResolution> ExtractAsync(MemoryStream stream, PackageIdentity package, string source, string hash, CancellationToken token)

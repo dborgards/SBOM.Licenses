@@ -8,7 +8,7 @@ namespace SBOM.Licenses.Services;
 
 internal sealed record ManifestFile(string File, string Sha256, string Source);
 internal sealed record ManifestEntry(SbomComponent Component, string? Identity, string Status, string? Source = null,
-    string? PackageSha256 = null, string? LicenseExpression = null, IReadOnlyList<ManifestFile>? Files = null, string? Reason = null);
+    string? PackageSha256 = null, string? LicenseExpression = null, IReadOnlyList<ManifestFile>? Files = null, string? Reason = null, string? ArchiveDigestStatus = null);
 internal sealed record LicenseManifest(int SchemaVersion, bool Strict, bool Complete, IReadOnlyList<ManifestEntry> Components,
     string? Reason = null);
 

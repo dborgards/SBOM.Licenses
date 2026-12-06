@@ -9,7 +9,7 @@ on:
 
 env:
   DOTNET_VERSION: '10.0.x'
-  SOLUTION_PATH: 'SBOM.Licenses.sln'
+  SOLUTION_PATH: 'SBOM.Licenses.slnx'
   PROJECT_PATH: 'src/SBOM.Licenses/SBOM.Licenses.csproj'
 
 jobs:

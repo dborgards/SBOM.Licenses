@@ -32,6 +32,11 @@ internal sealed class LicenseDownloadOrchestrator(
         }, async (index, cancellation) =>
         {
             var component = components[index];
+            if (component.IsDocumentSubject)
+            {
+                entries[index] = new(component, null, "subject", Reason: "Explicitly described SPDX product, not a dependency row.");
+                return;
+            }
             PackageIdentity.TryCreate(component, out var package, out var reason);
             var identity = package?.Key ?? component.PackageUrl;
             if (exclusion.IsExcluded(package?.Id ?? component.Name ?? string.Empty))
@@ -48,17 +53,19 @@ internal sealed class LicenseDownloadOrchestrator(
                 foreach (var evidence in result.Files ?? [])
                     written.Add(await files.SaveAsync(component, package, evidence, cancellation));
                 entries[index] = new(component, identity, result.Status, result.Source, result.PackageSha256,
-                    result.Expression, written, result.Reason);
+                    result.Expression, written, result.Reason, result.ArchiveDigestStatus);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
                 HttpRequestException or JsonException or FormatException or DecoderFallbackException or XmlException)
             {
                 entries[index] = new(component, identity, "unresolved", result?.Source, result?.PackageSha256,
-                    result?.Expression, written, ex.Message);
+                    result?.Expression, written, ex.Message, result?.ArchiveDigestStatus);
             }
         });
 
-        var eligible = entries.Count(e => e.Status != "excluded");
+        var subjects = entries.Count(e => e.Status == "subject");
+        var excluded = entries.Count(e => e.Status == "excluded");
+        var eligible = entries.Length - subjects - excluded;
         var resolved = entries.Count(e => e.Status == "resolved");
         var advisory = entries.Count(e => e.Status == "advisory");
         var unresolved = entries.Count(e => e.Status == "unresolved");
@@ -70,7 +77,7 @@ internal sealed class LicenseDownloadOrchestrator(
         var complete = error is null && eligible > 0 && resolved == eligible;
         await files.SaveManifestAsync(new LicenseManifest(1, config.Strict, complete, entries, error), token);
 
-        Console.WriteLine($"Components: {entries.Length}; excluded: {entries.Length - eligible}; resolved: {resolved}; advisory: {advisory}; unresolved: {unresolved}.");
+        Console.WriteLine($"Components: {entries.Length}; subjects: {subjects}; excluded: {excluded}; resolved: {resolved}; advisory: {advisory}; unresolved: {unresolved}.");
         Console.WriteLine($"Manifest: {Path.Combine(files.OutputDirectory, LicenseFileManager.ManifestName)}");
         if (error is not null)
             Console.Error.WriteLine(error);

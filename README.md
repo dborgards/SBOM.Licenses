@@ -22,17 +22,19 @@ Generate your SBOM separately from the project you intend to ship. Run restore f
 3. For `<license type="file">`, use the exact declared file in the ZIP. For `type="expression"`, keep the full SPDX expression and obtain standard license and exception texts from the configured directory or the pinned SPDX License List revision. `OR` remains a choice even though all alternatives are exported. Recognized packaged root license/notice files are preserved as applicable. A standard SPDX template does not supply missing package-specific copyright notices; review the manifest and distribution obligations separately. Custom expressions without resolvable text are not guessed.
 4. Without a declaration, recognized root license files are advisory. URLs from the SBOM are ignored by default. In non-strict mode you can explicitly allow HTTPS hosts or enable unversioned GitHub repository hints; those results are always advisory. Arbitrary URL redirects are not followed. Download size, timeout and parallelism are bounded.
 
-The reader checks the format at the root and visits nested CycloneDX components, including children of the metadata product. It does not treat the metadata product itself as a dependency. Original SBOM license declarations are retained as input evidence, not silently equated with the package license. See [NuGet's license metadata documentation](https://learn.microsoft.com/en-us/nuget/reference/nuspec#license) and the [SPDX License List](https://spdx.org/licenses/).
+The reader checks the format at the root and visits nested CycloneDX components, including children of the metadata product. It does not treat the metadata product itself as a dependency. In SPDX, one explicitly described package with no PURL is reported as the document subject when other package rows exist; a sole row or ambiguous set of described packages is not dropped. Original SBOM license declarations are retained as input evidence, not silently equated with the package license. See [NuGet's license metadata documentation](https://learn.microsoft.com/en-us/nuget/reference/nuspec#license) and the [SPDX License List](https://spdx.org/licenses/).
 
 ### Strict mode and the manifest
 
-`licenses.manifest.json` contains one row per SBOM component. Status is `resolved`, `advisory`, `excluded`, or `unresolved`. It includes the reasons for non-resolution and the package SHA-256 where available. Manifest-relative filenames are safe and tied to the component identity and evidence source. A previous file counts only if it matches the freshly resolved bytes; strict mode does not overwrite differing output and rejects unrelated existing files.
+`licenses.manifest.json` contains one row per SBOM component. Status is `resolved`, `advisory`, `excluded`, `subject`, or `unresolved`. It includes the reasons for non-resolution and the package SHA-256 where available. Manifest-relative filenames are safe and tied to the component identity and evidence source. A previous file counts only if it matches the freshly resolved bytes; strict mode does not overwrite differing output and rejects unrelated existing files.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Scan finished. In strict mode this also means at least one eligible component was found, every eligible component is resolved, and the output has no stale files. In non-strict mode inspect the manifest for advisory, excluded or empty results. |
 | 1 | Unresolved components or, in strict mode, a coverage/output failure. |
 | 2 | Invalid input/configuration, execution failure or cancellation. |
+
+When a CycloneDX component explicitly names a `.nupkg` via `bsi:component:filename`, the tool checks all supplied SHA-256/SHA-512 digests against the archive before reading its license. Otherwise, a checksum may refer to a different file (for example a DLL), so it is preserved without enforcing it by default. For SBOM producers that guarantee archive-level component hashes, set `AssumeComponentHashesAreNuGetArchiveDigests` in the trusted config. The manifest distinguishes verified, missing, unverified-scope and unsupported digests. Use the original release artifact when the SBOM hashes it: the repository-signed NuGet.org download can have different bytes.
 
 An exclusion is explicit, never a successful resolution. The manifest is marked incomplete before processing starts and is replaced atomically. Treat `complete: true` as evidence that the tool resolved the configured scope, not as legal compliance.
 
@@ -65,7 +67,7 @@ Pass a **trusted** config file explicitly with `--config`. An ambient `appsettin
 ## Develop
 
 ```sh
-dotnet test SBOM.Licenses.sln -c Release
+dotnet test SBOM.Licenses.slnx -c Release
 dotnet pack src/SBOM.Licenses -c Release -o artifacts
 python3 eng/smoke-test-tool.py artifacts
 ```

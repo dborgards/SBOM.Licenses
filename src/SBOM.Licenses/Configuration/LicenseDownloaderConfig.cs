@@ -10,6 +10,7 @@ public sealed class LicenseDownloaderConfig
     public List<string> ExcludedPackagePatterns { get; set; } = [];
     public string? GitHubToken { get; set; }
     public bool Strict { get; set; }
+    public bool AssumeComponentHashesAreNuGetArchiveDigests { get; set; }
     public bool Offline { get; set; }
     public bool AllowRemotePackagesInStrictMode { get; set; }
     public string? PackageDirectory { get; set; }

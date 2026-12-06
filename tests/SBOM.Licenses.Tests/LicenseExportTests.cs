@@ -11,7 +11,7 @@ namespace SBOM.Licenses.Tests;
 public sealed class LicenseExportTests : IDisposable
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("sbom-licenses-tests-");
-    private static CancellationToken Token => CancellationToken.None;
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task SpdxCommentDoesNotSelectCycloneDx()
