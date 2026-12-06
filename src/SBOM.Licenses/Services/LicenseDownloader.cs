@@ -36,7 +36,7 @@ internal sealed class LicenseDownloader(LicenseDownloaderConfig config, Artifact
                 var hash = Convert.ToHexString(SHA256.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length))).ToLowerInvariant();
                 var digest = CheckArchiveDigests(component, stream, hash);
                 if (digest.Error is not null)
-                    return new("unresolved", artifact.Source, hash, Reason: digest.Error, ArchiveDigestStatus: "mismatch");
+                    return new("unresolved", artifact.Source, hash, Reason: digest.Error, ArchiveDigestStatus: digest.Status);
                 try
                 {
                     return (await ExtractAsync(stream, package, artifact.Source, hash, token)) with { ArchiveDigestStatus = digest.Status };
@@ -85,7 +85,9 @@ internal sealed class LicenseDownloader(LicenseDownloaderConfig config, Artifact
                 return ("mismatch", $"NuGet archive digest does not match the SBOM ({name}).");
             checkedCount++;
         }
-        return (checkedCount == 0 ? "unsupported" : "matched", null);
+        if (checkedCount == 0)
+            return ("unsupported", config.Strict ? "The SBOM declares an archive digest, but none is supported (SHA-256 or SHA-512 required)." : null);
+        return ("matched", null);
     }
 
     private async Task<LicenseResolution> ExtractAsync(MemoryStream stream, PackageIdentity package, string source, string hash, CancellationToken token)

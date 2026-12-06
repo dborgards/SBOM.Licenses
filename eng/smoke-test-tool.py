@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 
 
@@ -110,7 +111,54 @@ def main(artifacts):
             "PackageDirectory": str(root), "AssumeComponentHashesAreNuGetArchiveDigests": True,
         }}), encoding="utf-8")
         run(*args, cwd=root, expected=1)
-        print("Installed-tool smoke: export, stale/empty input, SPDX subject and archive digests verified.")
+        component["properties"] = [{"name": "bsi:component:filename", "value": package_path.name}]
+        config.write_text(json.dumps({"LicenseDownloader": {"PackageDirectory": str(root)}}), encoding="utf-8")
+        component["hashes"] = [{"alg": "SHA-1", "content": hashlib.sha1(package_path.read_bytes()).hexdigest()}]
+        sbom.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [component]}), encoding="utf-8")
+        unsupported_output = root / "unsupported-archive"
+        run(str(tool), str(sbom), str(unsupported_output), "--strict", "--offline", "--config", str(config),
+            cwd=root, expected=1)
+        report = json.loads((unsupported_output / manifest.name).read_text(encoding="utf-8"))
+        assert not report["complete"]
+        assert report["components"][0]["archiveDigestStatus"] == "unsupported"
+        assert report["components"][0]["status"] == "unresolved"
+
+        advisory_output = root / "unchecked-archive"
+        run(str(tool), str(sbom), str(advisory_output), "--offline", "--config", str(config), cwd=root)
+        report = json.loads((advisory_output / manifest.name).read_text(encoding="utf-8"))
+        assert report["components"][0]["archiveDigestStatus"] == "unsupported"
+
+        input_dir = root / "imported"
+        input_dir.mkdir()
+        cache = input_dir / "custom-cache"
+        package_id = f"cache-test-{uuid.uuid4().hex}"
+        cache_version = cache / package_id / "1.0.0"
+        cache_version.mkdir(parents=True)
+        with zipfile.ZipFile(cache_version / f"{package_id}.1.0.0.nupkg", "w") as archive:
+            archive.writestr(f"{package_id}.nuspec", f"<package><metadata><id>{package_id}</id>"
+                             "<version>1.0.0</version><license type=\"file\">LICENSE</license></metadata></package>")
+            archive.writestr("LICENSE", "Package license from the chosen cache.")
+        local_settings = '<configuration><config><add key="globalPackagesFolder" value="custom-cache" /></config></configuration>'
+        (input_dir / "NuGet.Config").write_text(local_settings, encoding="utf-8")
+        # Also ensure the working directory is not used as the basis for implicit config discovery.
+        feed_config.write_text(local_settings.replace("custom-cache", "imported/custom-cache"), encoding="utf-8")
+        input_sbom = input_dir / "bom.json"
+        input_sbom.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+            {"name": package_id, "version": "1.0.0", "purl": f"pkg:nuget/{package_id}@1.0.0"}
+        ]}), encoding="utf-8")
+        cache_output = root / "cache-result"
+        args = (str(tool), str(input_sbom), str(cache_output), "--strict", "--offline")
+        env = {key: value for key, value in os.environ.items() if key.upper() != "NUGET_PACKAGES"}
+        run(*args, expected=1, cwd=root, env=env)
+        report = json.loads((cache_output / manifest.name).read_text(encoding="utf-8"))
+        assert not report["complete"]
+        assert report["components"][0]["reason"] == "No exact package available from the enabled sources."
+        run(*args, cwd=root, env={**env, "NUGET_PACKAGES": str(cache)})
+        report = json.loads((cache_output / manifest.name).read_text(encoding="utf-8"))
+        assert report["complete"]
+        assert report["components"][0]["source"] == "nuget-global-packages"
+        assert report["components"][0]["archiveDigestStatus"] == "not-provided"
+        print("Installed-tool smoke: export, stale/empty input, SPDX subject, archive digests and cache scope verified.")
 
 
 if __name__ == "__main__":

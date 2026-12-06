@@ -86,8 +86,9 @@ internal static class Program
             uri.Query.Length != 0 || uri.Fragment.Length != 0))
             throw new ArgumentException("NuGetServiceIndex must be a plain HTTPS URL.");
 
-        var root = Path.GetDirectoryName(Path.GetFullPath(config.SbomPath))!;
-        var cache = SettingsUtility.GetGlobalPackagesFolder(NuGetSettings.LoadDefaultSettings(root));
+        // The input document cannot select its own package source via a neighbouring NuGet.Config.
+        // Use NUGET_PACKAGES or user-level defaults, independently of the input and working directories.
+        var cache = SettingsUtility.GetGlobalPackagesFolder(NuGetSettings.LoadDefaultSettings(root: null));
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
         var http = new ArtifactHttpClient(client);
         var licenseDownloader = new LicenseDownloader(config, http, new PackageSource(config, http, cache, token),
