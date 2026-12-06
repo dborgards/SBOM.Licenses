@@ -62,7 +62,7 @@ The GitHub Actions workflow (`.github/workflows/build-and-publish.yml`) runs on:
 
 #### Build Job (runs on all triggers)
 1. Checkout code with full history (required for MinVer)
-2. Setup .NET 8.0
+2. Setup .NET 10
 3. Restore dependencies
 4. Build in Release configuration
 5. Create NuGet package

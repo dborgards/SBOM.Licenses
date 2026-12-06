@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
 
 env:
-  DOTNET_VERSION: '8.0.x'
+  DOTNET_VERSION: '10.0.x'
+  SOLUTION_PATH: 'SBOM.Licenses.sln'
   PROJECT_PATH: 'src/SBOM.Licenses/SBOM.Licenses.csproj'
 
 jobs:
@@ -28,13 +29,18 @@ jobs:
         dotnet-version: ${{ env.DOTNET_VERSION }}
 
     - name: Restore dependencies
-      run: dotnet restore ${{ env.PROJECT_PATH }}
+      run: dotnet restore ${{ env.SOLUTION_PATH }}
 
     - name: Build
-      run: dotnet build ${{ env.PROJECT_PATH }} --configuration Release --no-restore
+      run: dotnet build ${{ env.SOLUTION_PATH }} --configuration Release --no-restore
 
     - name: Test
-      run: dotnet test --configuration Release --no-build --verbosity normal
+      run: dotnet test ${{ env.SOLUTION_PATH }} --configuration Release --no-build --verbosity normal
+
+    - name: Smoke-test packed tool
+      run: |
+        dotnet pack ${{ env.PROJECT_PATH }} --configuration Release --no-build --output ./smoke-artifacts
+        python3 eng/smoke-test-tool.py ./smoke-artifacts
 
   release:
     name: Semantic Release

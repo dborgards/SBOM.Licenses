@@ -6,38 +6,17 @@ Thank you for your interest in contributing to SBOM License Downloader! This doc
 
 ```
 SBOM.Licenses/
-├── src/
-│   └── SBOM.Licenses/
-│       ├── Configuration/
-│       │   └── LicenseDownloaderConfig.cs
-│       ├── Models/
-│       │   ├── SbomComponent.cs
-│       │   ├── CycloneDxModels.cs
-│       │   └── SpdxModels.cs
-│       ├── Services/
-│       │   ├── SbomReader.cs
-│       │   ├── LicenseDownloader.cs
-│       │   ├── LicenseFileManager.cs
-│       │   ├── GitHubLicenseService.cs
-│       │   ├── PackageExclusionService.cs
-│       │   └── LicenseDownloadOrchestrator.cs
-│       ├── Program.cs
-│       ├── appsettings.json
-│       └── SBOM.Licenses.csproj
-├── examples/
-│   ├── example-sbom.json
-│   ├── example-spdx-sbom.json
-│   └── test-github-sbom.json
-├── LICENSE
-├── README.md
-└── CONTRIBUTING.md
+├── src/SBOM.Licenses/         CLI, configuration and export services
+├── tests/SBOM.Licenses.Tests/ Parser, package and export regressions
+├── eng/smoke-test-tool.py      Installed-package CLI checks
+└── examples/                  Example input documents
 ```
 
 ## Development Setup
 
 ### Prerequisites
 
-- .NET 8.0 SDK or higher
+- .NET 10 SDK
 - Git
 - A code editor (Visual Studio, VS Code, or Rider recommended)
 
@@ -64,17 +43,16 @@ SBOM.Licenses/
 dotnet build
 
 # Pack as NuGet package
-dotnet pack -c Release
+dotnet pack src/SBOM.Licenses -c Release -o artifacts
 
 # Install locally for testing
-dotnet tool install --global --add-source ./bin/Release SBOM.Licenses
+python3 eng/smoke-test-tool.py artifacts
 ```
 
 ### Running Tests
 
 ```bash
-cd src/SBOM.Licenses
-dotnet test
+dotnet test SBOM.Licenses.sln -c Release
 ```
 
 ### Testing Your Changes
@@ -87,8 +65,8 @@ dotnet tool uninstall --global SBOM.Licenses
 
 # Build and install your version
 cd src/SBOM.Licenses
-dotnet pack -c Release
-dotnet tool install --global --add-source ./bin/Release SBOM.Licenses
+dotnet pack src/SBOM.Licenses -c Release -o artifacts
+python3 eng/smoke-test-tool.py artifacts
 
 # Test with example SBOM
 sbom-licenses ./examples/example-sbom.json

@@ -1,140 +1,98 @@
-using System.Net.Http;
+using System.Reflection;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Logging;
+using NuGetSettings = NuGet.Configuration.Settings;
+using SettingsUtility = NuGet.Configuration.SettingsUtility;
 using SBOM.Licenses.Configuration;
 using SBOM.Licenses.Services;
 
 namespace SBOM.Licenses;
 
-class Program
+internal static class Program
 {
-    static async Task<int> Main(string[] args)
+    internal static async Task<int> Main(string[] args)
     {
-        // Build configuration
-        var configuration = new ConfigurationBuilder()
-            .SetBasePath(Directory.GetCurrentDirectory())
-            .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
-            .AddCommandLine(args)
-            .Build();
-
-        // Setup logging
-        using var loggerFactory = LoggerFactory.Create(builder =>
-        {
-            builder
-                .AddConfiguration(configuration.GetSection("Logging"))
-                .AddConsole();
-        });
-
-        var logger = loggerFactory.CreateLogger<Program>();
-
+        using var cancellation = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+        Console.CancelKeyPress += handler;
         try
         {
-            logger.LogInformation("SBOM License Downloader v1.0");
-            logger.LogInformation("=====================================");
+            return await RunAsync(args, cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Console.Error.WriteLine("Cancelled.");
+            return 2;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+            or ArgumentException or FormatException or InvalidOperationException or JsonException)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 2;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
+    }
 
-            // Load configuration
-            var config = new LicenseDownloaderConfig();
-            configuration.GetSection(LicenseDownloaderConfig.SectionName).Bind(config);
-
-            // Override with command line arguments if provided
-            if (args.Length > 0)
-            {
-                config.SbomPath = args[0];
-            }
-            if (args.Length > 1)
-            {
-                config.OutputDirectory = args[1];
-            }
-
-            // Validate configuration
-            if (!File.Exists(config.SbomPath))
-            {
-                logger.LogError("SBOM file not found: {SbomPath}", config.SbomPath);
-                logger.LogInformation("");
-                logger.LogInformation("Usage:");
-                logger.LogInformation("  SBOM.Licenses [sbom-path] [output-directory]");
-                logger.LogInformation("");
-                logger.LogInformation("Examples:");
-                logger.LogInformation("  SBOM.Licenses ./sbom.json ./licenses");
-                logger.LogInformation("  SBOM.Licenses ./my-project-sbom.json");
-                logger.LogInformation("");
-                logger.LogInformation("Configuration can also be set in appsettings.json");
-                return 1;
-            }
-
-            // GitHub token from config or environment variable
-            var githubToken = config.GitHubToken ?? Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-
-            logger.LogInformation("Configuration:");
-            logger.LogInformation("  SBOM Path: {SbomPath}", config.SbomPath);
-            logger.LogInformation("  Output Directory: {OutputDirectory}", config.OutputDirectory);
-            logger.LogInformation("  Default Extension: {Extension}", config.DefaultFileExtension);
-            logger.LogInformation("  Overwrite Existing: {Overwrite}", config.OverwriteExistingFiles);
-            logger.LogInformation("  GitHub API: {Status}", !string.IsNullOrEmpty(githubToken) ? "Enabled (with token)" : "Enabled (unauthenticated)");
-            if (config.ExcludedPackagePatterns.Count > 0)
-            {
-                logger.LogInformation("  Excluded Patterns: {Patterns}", string.Join(", ", config.ExcludedPackagePatterns));
-            }
-            logger.LogInformation("");
-
-            // Create services
-            var httpClient = new HttpClient();
-            httpClient.DefaultRequestHeaders.Add("User-Agent", "SBOM-License-Downloader/1.0");
-
-            var sbomReader = new SbomReader(loggerFactory.CreateLogger<SbomReader>());
-
-            // Create GitHub service (separate HttpClient to avoid conflicting headers)
-            var githubHttpClient = new HttpClient();
-            var githubService = new GitHubLicenseService(
-                loggerFactory.CreateLogger<GitHubLicenseService>(),
-                githubHttpClient,
-                githubToken);
-
-            var licenseDownloader = new LicenseDownloader(
-                loggerFactory.CreateLogger<LicenseDownloader>(),
-                httpClient,
-                githubService);
-            var fileManager = new LicenseFileManager(
-                loggerFactory.CreateLogger<LicenseFileManager>(),
-                config.OutputDirectory,
-                config.DefaultFileExtension,
-                config.CreateOutputDirectoryIfNotExists,
-                config.OverwriteExistingFiles);
-            var exclusionService = new PackageExclusionService(config);
-            var orchestrator = new LicenseDownloadOrchestrator(
-                loggerFactory.CreateLogger<LicenseDownloadOrchestrator>(),
-                sbomReader,
-                licenseDownloader,
-                fileManager,
-                exclusionService);
-
-            // Execute
-            var summary = await orchestrator.ExecuteAsync(config.SbomPath);
-
-            // Display summary
-            logger.LogInformation("");
-            logger.LogInformation("=====================================");
-            logger.LogInformation("Summary:");
-            logger.LogInformation("  Total Components: {Total}", summary.TotalComponents);
-            logger.LogInformation("  Excluded Packages: {Excluded}", summary.ExcludedPackages);
-            logger.LogInformation("  Successful Downloads: {Success}", summary.SuccessfulDownloads);
-            logger.LogInformation("  Failed Downloads: {Failed}", summary.FailedDownloads);
-            logger.LogInformation("  Output Directory: {Directory}", summary.OutputDirectory);
-            logger.LogInformation("=====================================");
-
-            if (summary.HasErrors)
-            {
-                logger.LogWarning("Process completed with errors");
-                return 1;
-            }
-
-            logger.LogInformation("Process completed successfully!");
+    private static async Task<int> RunAsync(string[] args, CancellationToken token)
+    {
+        if (args is ["--help"] or ["-h"])
+        {
+            Console.WriteLine("Usage: sbom-licenses [sbom-path] [output-directory] [--strict] [--offline] [--config FILE]");
             return 0;
         }
-        catch (Exception ex)
+        if (args is ["--version"])
         {
-            logger.LogError(ex, "Fatal error occurred");
-            return 1;
+            Console.WriteLine(typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
+            return 0;
         }
+        var positional = new List<string>();
+        string? configPath = null;
+        var strict = false;
+        var offline = false;
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--strict": strict = true; break;
+                case "--offline": offline = true; break;
+                case "--config" when i + 1 < args.Length && !args[i + 1].StartsWith('-'):
+                    if (configPath is not null) throw new ArgumentException("Only one --config is supported.");
+                    configPath = args[++i];
+                    break;
+                default:
+                    if (args[i].StartsWith('-') || positional.Count >= 2)
+                        throw new ArgumentException("Invalid arguments. See sbom-licenses --help.");
+                    positional.Add(args[i]);
+                    break;
+            }
+        }
+        var config = new LicenseDownloaderConfig();
+        if (configPath is not null)
+            new ConfigurationBuilder().SetBasePath(Directory.GetCurrentDirectory())
+                .AddJsonFile(configPath, optional: false, reloadOnChange: false)
+                .Build().GetSection(LicenseDownloaderConfig.SectionName).Bind(config);
+        if (positional.Count > 0) config.SbomPath = positional[0];
+        if (positional.Count > 1) config.OutputDirectory = positional[1];
+        config.Strict |= strict;
+        config.Offline |= offline;
+        config.GitHubToken ??= Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+        if (config.MaxParallelism is < 1 or > 8)
+            throw new ArgumentException("MaxParallelism must be between 1 and 8.");
+        if (config.NuGetServiceIndex is { } source &&
+            (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || !ArtifactHttpClient.IsAllowed(uri, [uri.IdnHost]) ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0))
+            throw new ArgumentException("NuGetServiceIndex must be a plain HTTPS URL.");
+
+        var root = Path.GetDirectoryName(Path.GetFullPath(config.SbomPath))!;
+        var cache = SettingsUtility.GetGlobalPackagesFolder(NuGetSettings.LoadDefaultSettings(root));
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        var http = new ArtifactHttpClient(client);
+        var licenseDownloader = new LicenseDownloader(config, http, new PackageSource(config, http, cache, token),
+            new SpdxTexts(config, http, token));
+        return await new LicenseDownloadOrchestrator(config, licenseDownloader, new LicenseFileManager(config),
+            new PackageExclusionService(config)).ExecuteAsync(token);
     }
 }

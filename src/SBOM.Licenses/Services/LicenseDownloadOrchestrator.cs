@@ -1,180 +1,79 @@
-using Microsoft.Extensions.Logging;
+using System.Text;
+using System.Xml;
+using System.Text.Json;
+using SBOM.Licenses.Configuration;
 
 namespace SBOM.Licenses.Services;
 
-/// <summary>
-/// Orchestrates the complete license download process
-/// </summary>
-public class LicenseDownloadOrchestrator
+internal sealed class LicenseDownloadOrchestrator(
+    LicenseDownloaderConfig config, LicenseDownloader downloader, LicenseFileManager files, PackageExclusionService exclusion)
 {
-    private readonly ILogger<LicenseDownloadOrchestrator> _logger;
-    private readonly SbomReader _sbomReader;
-    private readonly LicenseDownloader _licenseDownloader;
-    private readonly LicenseFileManager _fileManager;
-    private readonly PackageExclusionService _exclusionService;
-
-    public LicenseDownloadOrchestrator(
-        ILogger<LicenseDownloadOrchestrator> logger,
-        SbomReader sbomReader,
-        LicenseDownloader licenseDownloader,
-        LicenseFileManager fileManager,
-        PackageExclusionService exclusionService)
+    public async Task<int> ExecuteAsync(CancellationToken token)
     {
-        _logger = logger;
-        _sbomReader = sbomReader;
-        _licenseDownloader = licenseDownloader;
-        _fileManager = fileManager;
-        _exclusionService = exclusionService;
-    }
-
-    /// <summary>
-    /// Executes the complete license download workflow
-    /// </summary>
-    public async Task<DownloadSummary> ExecuteAsync(string sbomPath)
-    {
-        var summary = new DownloadSummary { SbomPath = sbomPath };
-
+        files.Prepare();
+        // Invalidate a previous successful report before scanning; cancellation must not leave a stale green manifest.
+        await files.SaveManifestAsync(new LicenseManifest(1, config.Strict, false, [], "Run not completed."), token);
+        IReadOnlyList<Models.SbomComponent> components;
         try
         {
-            _logger.LogInformation("=== Starting License Download Process ===");
-            _logger.LogInformation("SBOM Path: {SbomPath}", sbomPath);
-
-            // Step 1: Read SBOM
-            _logger.LogInformation("Step 1: Reading SBOM...");
-            var allComponents = await _sbomReader.ReadSbomAsync(sbomPath);
-            summary.TotalComponents = allComponents.Count;
-
-            if (allComponents.Count == 0)
-            {
-                _logger.LogWarning("No components found in SBOM");
-                return summary;
-            }
-
-            _logger.LogInformation("Found {Count} components in SBOM", allComponents.Count);
-
-            // Filter out excluded packages in a single pass
-            var components = new List<Models.SbomComponent>();
-            var excludedCount = 0;
-
-            foreach (var component in allComponents)
-            {
-                if (_exclusionService.IsExcluded(component.Name))
-                {
-                    excludedCount++;
-                    _logger.LogDebug("Excluded package: {PackageName}", component.Name);
-                }
-                else
-                {
-                    components.Add(component);
-                }
-            }
-
-            summary.ExcludedPackages = excludedCount;
-
-            if (excludedCount > 0)
-            {
-                _logger.LogInformation("Excluded {Count} packages based on configured patterns", excludedCount);
-            }
-
-            if (components.Count == 0)
-            {
-                _logger.LogWarning("All components were excluded - no licenses to download");
-                return summary;
-            }
-
-            _logger.LogInformation("Processing {Count} components (after exclusions)", components.Count);
-
-            // Step 2: Download licenses
-            _logger.LogInformation("Step 2: Downloading licenses...");
-
-            var downloadTasks = components.Select(async component =>
-            {
-                try
-                {
-                    var result = await _licenseDownloader.DownloadLicenseAsync(component);
-
-                    if (result.Success)
-                    {
-                        // Step 3: Save license file
-                        var savedPath = await _fileManager.SaveLicenseAsync(result);
-
-                        if (savedPath != null)
-                        {
-                            return (Success: true, Component: component.Name, Error: (string?)null);
-                        }
-                        else
-                        {
-                            return (Success: false, Component: component.Name, Error: "Failed to save file");
-                        }
-                    }
-                    else
-                    {
-                        return (Success: false, Component: component.Name, Error: result.ErrorMessage ?? "Download failed");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error processing component {Component}", component.Name);
-                    return (Success: false, Component: component.Name, Error: ex.Message);
-                }
-            });
-
-            var results = await Task.WhenAll(downloadTasks);
-
-            summary.SuccessfulDownloads = results.Count(r => r.Success);
-            summary.FailedDownloads = results.Count(r => !r.Success);
-            summary.FailedComponents = results.Where(r => !r.Success)
-                .Select(r => $"{r.Component}: {r.Error}")
-                .ToList();
-
-            // Get final statistics
-            var stats = _fileManager.GetStats();
-            summary.TotalFilesCreated = stats.TotalFiles;
-            summary.TotalSizeBytes = stats.TotalSizeBytes;
-            summary.OutputDirectory = stats.OutputDirectory;
-
-            _logger.LogInformation("=== Download Process Complete ===");
-            _logger.LogInformation("Total components: {Total}", summary.TotalComponents);
-            _logger.LogInformation("Excluded packages: {Excluded}", summary.ExcludedPackages);
-            _logger.LogInformation("Successful downloads: {Success}", summary.SuccessfulDownloads);
-            _logger.LogInformation("Failed downloads: {Failed}", summary.FailedDownloads);
-            _logger.LogInformation("Total files: {Files}, Total size: {Size}",
-                summary.TotalFilesCreated, stats.TotalSizeFormatted);
-
-            if (summary.FailedComponents.Count > 0)
-            {
-                _logger.LogWarning("Failed components:");
-                foreach (var failed in summary.FailedComponents)
-                {
-                    _logger.LogWarning("  - {Component}", failed);
-                }
-            }
+            components = await SbomReader.ReadAsync(config.SbomPath, token);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
         {
-            _logger.LogError(ex, "Fatal error during license download process");
-            summary.FatalError = ex.Message;
+            await files.SaveManifestAsync(new LicenseManifest(1, config.Strict, false, [], ex.Message), token);
+            Console.Error.WriteLine(ex.Message);
+            return 2;
         }
+        var entries = new ManifestEntry[components.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, components.Count), new ParallelOptions
+        {
+            CancellationToken = token,
+            MaxDegreeOfParallelism = config.MaxParallelism
+        }, async (index, cancellation) =>
+        {
+            var component = components[index];
+            PackageIdentity.TryCreate(component, out var package, out var reason);
+            var identity = package?.Key ?? component.PackageUrl;
+            if (exclusion.IsExcluded(package?.Id ?? component.Name ?? string.Empty))
+            {
+                entries[index] = new(component, identity, "excluded", Reason: "Explicit package exclusion.");
+                return;
+            }
 
-        return summary;
+            var written = new List<ManifestFile>();
+            LicenseResolution? result = null;
+            try
+            {
+                result = await downloader.ResolveAsync(component, package, reason, cancellation);
+                foreach (var evidence in result.Files ?? [])
+                    written.Add(await files.SaveAsync(component, package, evidence, cancellation));
+                entries[index] = new(component, identity, result.Status, result.Source, result.PackageSha256,
+                    result.Expression, written, result.Reason);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                HttpRequestException or JsonException or FormatException or DecoderFallbackException or XmlException)
+            {
+                entries[index] = new(component, identity, "unresolved", result?.Source, result?.PackageSha256,
+                    result?.Expression, written, ex.Message);
+            }
+        });
+
+        var eligible = entries.Count(e => e.Status != "excluded");
+        var resolved = entries.Count(e => e.Status == "resolved");
+        var advisory = entries.Count(e => e.Status == "advisory");
+        var unresolved = entries.Count(e => e.Status == "unresolved");
+        var error = config.Strict && eligible == 0 ? "No eligible components were resolved." : files.StrictOutputError(entries);
+        if (error is null && entries.Where(entry => entry.PackageSha256 is not null)
+            .GroupBy(entry => entry.Identity).Any(group => group.Select(entry => entry.PackageSha256)
+                .Distinct(StringComparer.Ordinal).Skip(1).Any()))
+            error = "More than one package archive was used for the same identity.";
+        var complete = error is null && eligible > 0 && resolved == eligible;
+        await files.SaveManifestAsync(new LicenseManifest(1, config.Strict, complete, entries, error), token);
+
+        Console.WriteLine($"Components: {entries.Length}; excluded: {entries.Length - eligible}; resolved: {resolved}; advisory: {advisory}; unresolved: {unresolved}.");
+        Console.WriteLine($"Manifest: {Path.Combine(files.OutputDirectory, LicenseFileManager.ManifestName)}");
+        if (error is not null)
+            Console.Error.WriteLine(error);
+        return (error is not null || (config.Strict ? !complete : unresolved > 0)) ? 1 : 0;
     }
-}
-
-/// <summary>
-/// Summary of the download process
-/// </summary>
-public class DownloadSummary
-{
-    public string SbomPath { get; set; } = string.Empty;
-    public int TotalComponents { get; set; }
-    public int ExcludedPackages { get; set; }
-    public int SuccessfulDownloads { get; set; }
-    public int FailedDownloads { get; set; }
-    public int TotalFilesCreated { get; set; }
-    public long TotalSizeBytes { get; set; }
-    public string OutputDirectory { get; set; } = string.Empty;
-    public List<string> FailedComponents { get; set; } = new();
-    public string? FatalError { get; set; }
-
-    public bool HasErrors => FailedDownloads > 0 || FatalError != null;
 }
