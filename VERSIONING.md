@@ -153,3 +153,7 @@ Check:
 - [Semantic Versioning](https://semver.org/)
 - [GitHub Actions Documentation](https://docs.github.com/en/actions)
 - [NuGet Package Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/publish-a-package)
+
+## Migration from 1.4.x
+
+The new exporter requires .NET 10. Pass trusted settings with `--config`; the working-directory `appsettings.json` is no longer loaded automatically. Output filenames are now manifest-driven. Treat these changes as a major release, not a compatible patch. If squash-merging the associated PR, keep its `BREAKING CHANGE:` footer in the squash commit message.
