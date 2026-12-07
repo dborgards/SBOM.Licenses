@@ -1,3 +1,17 @@
+# [2.0.0](https://github.com/dborgards/SBOM.Licenses/compare/v1.4.0...v2.0.0) (2026-12-07)
+
+
+* fix!: resolve licenses from exact NuGet packages ([#39](https://github.com/dborgards/SBOM.Licenses/issues/39)) ([381e4ee](https://github.com/dborgards/SBOM.Licenses/commit/381e4eeecb31277cbdbc5fcd60db3f64d0bd32f3))
+
+
+### BREAKING CHANGES
+
+* The tool now requires .NET 10, loads configuration only via --config, and names exported files via a manifest.
+
+* fix: verify SBOM archive digests and modernize tests
+
+* fix: enforce trusted package cache and strict archive checks
+
 # [1.4.0](https://github.com/dborgards/SBOM.Licenses/compare/v1.3.1...v1.4.0) (2026-03-17)
 
 
