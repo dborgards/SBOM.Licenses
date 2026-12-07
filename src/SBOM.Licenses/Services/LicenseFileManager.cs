@@ -1,184 +1,108 @@
-using Microsoft.Extensions.Logging;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using SBOM.Licenses.Configuration;
 using SBOM.Licenses.Models;
 
 namespace SBOM.Licenses.Services;
 
-/// <summary>
-/// Manages saving license files with proper naming conventions
-/// </summary>
-public class LicenseFileManager
-{
-    private readonly ILogger<LicenseFileManager> _logger;
-    private readonly string _outputDirectory;
-    private readonly string _defaultExtension;
-    private readonly bool _createDirectoryIfNotExists;
-    private readonly bool _overwriteExisting;
+internal sealed record ManifestFile(string File, string Sha256, string Source);
+internal sealed record ManifestEntry(SbomComponent Component, string? Identity, string Status, string? Source = null,
+    string? PackageSha256 = null, string? LicenseExpression = null, IReadOnlyList<ManifestFile>? Files = null, string? Reason = null, string? ArchiveDigestStatus = null);
+internal sealed record LicenseManifest(int SchemaVersion, bool Strict, bool Complete, IReadOnlyList<ManifestEntry> Components,
+    string? Reason = null);
 
-    public LicenseFileManager(
-        ILogger<LicenseFileManager> logger,
-        string outputDirectory,
-        string defaultExtension = ".txt",
-        bool createDirectoryIfNotExists = true,
-        bool overwriteExisting = false)
+internal sealed class LicenseFileManager(LicenseDownloaderConfig config)
+{
+    internal const string ManifestName = "licenses.manifest.json";
+    private readonly string _output = Path.GetFullPath(config.OutputDirectory);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    public string OutputDirectory => _output;
+
+    public void Prepare()
     {
-        _logger = logger;
-        _outputDirectory = outputDirectory;
-        _defaultExtension = defaultExtension;
-        _createDirectoryIfNotExists = createDirectoryIfNotExists;
-        _overwriteExisting = overwriteExisting;
+        if (config.CreateOutputDirectoryIfNotExists)
+            Directory.CreateDirectory(_output);
+        RejectLink(_output);
+        if (!Directory.Exists(_output))
+            throw new DirectoryNotFoundException("The license output directory does not exist.");
     }
 
-    /// <summary>
-    /// Saves a license file with proper naming: PackageName-Version.extension
-    /// </summary>
-    public async Task<string?> SaveLicenseAsync(LicenseDownloadResult downloadResult)
+    public async Task<ManifestFile> SaveAsync(SbomComponent component, PackageIdentity? package, EvidenceFile evidence, CancellationToken token)
     {
-        if (!downloadResult.Success || downloadResult.Content == null)
-        {
-            _logger.LogWarning("Cannot save license - download was not successful");
-            return null;
-        }
+        var prefix = new string((package is null ? component.Name ?? "unknown" : $"{package.Id}-{package.Version}")
+            .Take(64).Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+        var identity = package?.Key ?? component.PackageUrl ?? JsonSerializer.Serialize(new { component.Name, component.Version, component.Reference });
+        var file = $"{prefix}-{Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[] { identity, evidence.Source })))[..32]}.txt";
+        var destination = Path.Combine(_output, file);
+        var digest = Hash(evidence.Content);
+        // Existing bytes are not evidence unless reverified against the bytes from this run.
+        await WriteAsync(destination, evidence.Content, config.OverwriteExistingFiles && !config.Strict, token);
+        return new ManifestFile(file, digest, evidence.Source);
+    }
 
+    public string? StrictOutputError(IReadOnlyList<ManifestEntry> entries)
+    {
+        if (!config.Strict)
+            return null;
+        var expected = entries.SelectMany(e => e.Files ?? []).Select(f => f.File)
+            .Append(ManifestName).ToHashSet(StringComparer.Ordinal);
+        return Directory.EnumerateFileSystemEntries(_output).Any(path => !expected.Contains(Path.GetFileName(path)))
+            ? "Output contains files not listed for this run. Use a clean output directory."
+            : null;
+    }
+
+    public Task SaveManifestAsync(LicenseManifest manifest, CancellationToken token) =>
+        WriteAsync(Path.Combine(_output, ManifestName), JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions), true, token);
+
+    private static async Task WriteAsync(string path, byte[] contents, bool overwrite, CancellationToken token)
+    {
+        RejectLink(path);
+        if (!overwrite && File.Exists(path))
+        {
+            await EnsureContentAsync(path, contents, token);
+            return;
+        }
+        var temp = Path.Combine(Path.GetDirectoryName(path)!, $".sbom-licenses-{Guid.NewGuid():N}.tmp");
         try
         {
-            // Ensure output directory exists
-            if (_createDirectoryIfNotExists && !Directory.Exists(_outputDirectory))
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+                await stream.WriteAsync(contents, token);
+            RejectLink(path);
+            try
             {
-                Directory.CreateDirectory(_outputDirectory);
-                _logger.LogInformation("Created output directory: {Directory}", _outputDirectory);
+                File.Move(temp, path, overwrite);
             }
-
-            // Build file name: PackageName-Version.extension
-            var fileName = BuildFileName(
-                downloadResult.Component.Name,
-                downloadResult.Component.Version,
-                downloadResult.OriginalFileName);
-
-            var filePath = Path.Combine(_outputDirectory, fileName);
-
-            // Check if file already exists
-            if (File.Exists(filePath) && !_overwriteExisting)
+            catch (IOException) when (!overwrite && File.Exists(path))
             {
-                _logger.LogInformation("License file already exists, skipping: {FilePath}", filePath);
-                return filePath;
+                await EnsureContentAsync(path, contents, token);
             }
-
-            // Save the file
-            await File.WriteAllBytesAsync(filePath, downloadResult.Content);
-            _logger.LogInformation("Saved license file: {FilePath}", filePath);
-
-            return filePath;
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogError(ex, "Error saving license file for {Component}", downloadResult.Component);
-            return null;
+            File.Delete(temp);
         }
     }
 
-    /// <summary>
-    /// Builds the file name according to the pattern: PackageName-Version.extension
-    /// </summary>
-    private string BuildFileName(string packageName, string version, string? originalFileName)
+    private static async Task EnsureContentAsync(string path, byte[] contents, CancellationToken token)
     {
-        // Sanitize package name and version for file system
-        var sanitizedName = SanitizeFileName(packageName);
-        var sanitizedVersion = SanitizeFileName(version);
-
-        // Get extension from original file name, or use default
-        var extension = GetFileExtension(originalFileName);
-
-        // Build final file name
-        return $"{sanitizedName}-{sanitizedVersion}{extension}";
+        RejectLink(path);
+        using var existing = await PackageSource.OpenBoundedAsync(path, token, LicenseDownloader.MaxTextBytes);
+        if (!existing.GetBuffer().AsSpan(0, (int)existing.Length).SequenceEqual(contents))
+            throw new InvalidDataException("Existing license file differs from the resolved content. Use a clean output directory.");
     }
 
-    /// <summary>
-    /// Gets the file extension from the original file name, or returns default
-    /// </summary>
-    private string GetFileExtension(string? fileName)
+    private static void RejectLink(string path)
     {
-        if (string.IsNullOrEmpty(fileName))
+        try
         {
-            return _defaultExtension;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Symbolic links are not allowed at license output paths.");
         }
-
-        var extension = Path.GetExtension(fileName);
-
-        // If no extension, use default
-        if (string.IsNullOrEmpty(extension))
-        {
-            return _defaultExtension;
-        }
-
-        // Ensure extension starts with a dot
-        if (!extension.StartsWith('.'))
-        {
-            extension = "." + extension;
-        }
-
-        return extension;
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
     }
 
-    /// <summary>
-    /// Sanitizes a string to be safe for use as a file name
-    /// </summary>
-    private string SanitizeFileName(string fileName)
-    {
-        // Replace invalid characters with underscore
-        var invalidChars = Path.GetInvalidFileNameChars();
-        var sanitized = new string(fileName.Select(c =>
-            invalidChars.Contains(c) ? '_' : c).ToArray());
-
-        // Remove any leading/trailing dots or spaces
-        sanitized = sanitized.Trim('.', ' ');
-
-        return sanitized;
-    }
-
-    /// <summary>
-    /// Gets statistics about saved licenses
-    /// </summary>
-    public LicenseFileStats GetStats()
-    {
-        if (!Directory.Exists(_outputDirectory))
-        {
-            return new LicenseFileStats();
-        }
-
-        var files = Directory.GetFiles(_outputDirectory);
-
-        return new LicenseFileStats
-        {
-            TotalFiles = files.Length,
-            TotalSizeBytes = files.Sum(f => new FileInfo(f).Length),
-            OutputDirectory = _outputDirectory
-        };
-    }
-}
-
-/// <summary>
-/// Statistics about saved license files
-/// </summary>
-public class LicenseFileStats
-{
-    public int TotalFiles { get; set; }
-    public long TotalSizeBytes { get; set; }
-    public string OutputDirectory { get; set; } = string.Empty;
-
-    public string TotalSizeFormatted => FormatBytes(TotalSizeBytes);
-
-    private static string FormatBytes(long bytes)
-    {
-        string[] sizes = { "B", "KB", "MB", "GB" };
-        double len = bytes;
-        int order = 0;
-
-        while (len >= 1024 && order < sizes.Length - 1)
-        {
-            order++;
-            len = len / 1024;
-        }
-
-        return $"{len:0.##} {sizes[order]}";
-    }
+    internal static string Hash(ReadOnlySpan<byte> content) => Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
 }

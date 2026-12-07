@@ -1,267 +1,126 @@
 using System.Text.Json;
-using Microsoft.Extensions.Logging;
 using SBOM.Licenses.Models;
-using SBOM.Licenses.Models.CycloneDx;
-using SBOM.Licenses.Models.Spdx;
 
 namespace SBOM.Licenses.Services;
 
-/// <summary>
-/// Reads and parses SBOM files in various formats
-/// </summary>
-public class SbomReader
+internal static class SbomReader
 {
-    private readonly ILogger<SbomReader> _logger;
+    private const int MaxSbomBytes = 32 * 1024 * 1024;
 
-    public SbomReader(ILogger<SbomReader> logger)
+    public static async Task<IReadOnlyList<SbomComponent>> ReadAsync(string path, CancellationToken cancellationToken)
     {
-        _logger = logger;
-    }
+        await using var stream = File.OpenRead(path);
+        using var buffer = await BoundedRead.CopyAsync(stream, MaxSbomBytes, cancellationToken);
+        var bytes = buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+        if (bytes.Span.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
+            bytes = bytes[3..];
+        using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 128 });
+        var root = json.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("A JSON SBOM must be an object.");
 
-    /// <summary>
-    /// Reads an SBOM file and extracts component information
-    /// </summary>
-    public async Task<List<SbomComponent>> ReadSbomAsync(string sbomPath)
-    {
-        if (!File.Exists(sbomPath))
+        var results = new List<SbomComponent>();
+        var isCycloneDx = Text(root, "bomFormat") == "CycloneDX";
+        var spdxVersion = Text(root, "spdxVersion");
+        var isSpdx = spdxVersion?.StartsWith("SPDX-", StringComparison.Ordinal) == true &&
+            Version.TryParse(spdxVersion["SPDX-".Length..], out var version) && version.Major == 2;
+        if (isCycloneDx && spdxVersion is not null)
+            throw new InvalidDataException("Ambiguous SBOM format.");
+        if (isCycloneDx)
         {
-            throw new FileNotFoundException($"SBOM file not found: {sbomPath}");
+            foreach (var component in Array(root, "components"))
+                ReadCycloneDx(component, results, cancellationToken);
+            // The product itself is not a dependency, but its nested components are.
+            foreach (var component in Array(Property(Property(root, "metadata"), "component"), "components"))
+                ReadCycloneDx(component, results, cancellationToken);
         }
-
-        _logger.LogInformation("Reading SBOM file: {SbomPath}", sbomPath);
-
-        var jsonContent = await File.ReadAllTextAsync(sbomPath);
-
-        // Try to detect format by checking for specific properties
-        if (jsonContent.Contains("\"bomFormat\"") || jsonContent.Contains("\"CycloneDX\""))
+        else if (isSpdx)
         {
-            _logger.LogInformation("Detected CycloneDX format");
-            return await ParseCycloneDxAsync(jsonContent);
-        }
-        else if (jsonContent.Contains("\"spdxVersion\"") || jsonContent.Contains("\"SPDX\""))
-        {
-            _logger.LogInformation("Detected SPDX format");
-            return await ParseSpdxAsync(jsonContent);
+            var packages = Array(root, "packages").ToArray();
+            var described = Array(root, "documentDescribes").Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null)
+                .OfType<string>().ToHashSet(StringComparer.Ordinal);
+            var documentId = Text(root, "SPDXID");
+            if (documentId is not null)
+            {
+                foreach (var relationship in Array(root, "relationships"))
+                {
+                    if (Text(relationship, "spdxElementId") == documentId &&
+                        Text(relationship, "relationshipType") == "DESCRIBES" &&
+                        Text(relationship, "relatedSpdxElement") is { } related)
+                        described.Add(related);
+                }
+            }
+
+            // DESCRIBES may identify a package that is itself the intended export. Only set
+            // aside the single, explicit, non-PURL product subject when there are other rows.
+            var subject = packages.Length > 1 && described.Count == 1 ? described.Single() : null;
+            foreach (var package in packages)
+                results.Add(ReadSpdx(package, subject));
         }
         else
-        {
-            throw new NotSupportedException("Unknown SBOM format. Supported formats: CycloneDX, SPDX");
-        }
+            throw new InvalidDataException("Supported formats: CycloneDX JSON and SPDX 2.x JSON.");
+        return results;
     }
 
-    private async Task<List<SbomComponent>> ParseCycloneDxAsync(string jsonContent)
+    private static void ReadCycloneDx(JsonElement component, List<SbomComponent> results, CancellationToken token)
     {
-        var options = new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true
-        };
-
-        var bom = JsonSerializer.Deserialize<CycloneDxBom>(jsonContent, options);
-
-        if (bom?.Components == null)
-        {
-            _logger.LogWarning("No components found in CycloneDX SBOM");
-            return new List<SbomComponent>();
-        }
-
-        var components = new List<SbomComponent>();
-
-        foreach (var component in bom.Components)
-        {
-            if (string.IsNullOrEmpty(component.Name))
-                continue;
-
-            var sbomComponent = new SbomComponent
-            {
-                Name = component.Name,
-                Version = component.Version ?? "unknown",
-                PackageUrl = component.Purl
-            };
-
-            // Extract license information
-            if (component.Licenses != null)
-            {
-                foreach (var license in component.Licenses)
-                {
-                    if (license.License?.Id != null)
-                    {
-                        sbomComponent.Licenses.Add(license.License.Id);
-                        if (license.License.Url != null)
-                        {
-                            sbomComponent.LicenseUrl = license.License.Url;
-                        }
-                    }
-                    else if (license.Expression != null)
-                    {
-                        sbomComponent.Licenses.Add(license.Expression);
-                    }
-                }
-            }
-
-            // Look for license URL and repository URL in external references
-            if (component.ExternalReferences != null)
-            {
-                var licenseRef = component.ExternalReferences
-                    .FirstOrDefault(r => r.Type?.Equals("license", StringComparison.OrdinalIgnoreCase) == true);
-
-                if (licenseRef?.Url != null)
-                {
-                    sbomComponent.LicenseUrl = licenseRef.Url;
-                }
-
-                // Extract VCS (repository) URL
-                var vcsRef = component.ExternalReferences
-                    .FirstOrDefault(r => r.Type?.Equals("vcs", StringComparison.OrdinalIgnoreCase) == true);
-
-                if (vcsRef?.Url != null)
-                {
-                    sbomComponent.RepositoryUrl = vcsRef.Url;
-                }
-            }
-
-            components.Add(sbomComponent);
-        }
-
-        _logger.LogInformation("Parsed {Count} components from CycloneDX SBOM", components.Count);
-        return components;
+        token.ThrowIfCancellationRequested();
+        RequireObject(component);
+        var licenses = Array(component, "licenses").ToArray();
+        var refs = Array(component, "externalReferences").ToArray();
+        string? FindRef(string type) => refs.Where(r => Is(Text(r, "type"), type)).Select(r => Text(r, "url")).FirstOrDefault();
+        var namesArchive = Array(component, "properties").Any(p =>
+            Text(p, "name") == "bsi:component:filename" &&
+            Text(p, "value")?.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase) == true);
+        results.Add(new SbomComponent(Text(component, "name"), Text(component, "version"), Text(component, "purl"), Text(component, "bom-ref"),
+            licenses.Select(l => Text(l, "expression") ?? Text(Property(l, "license"), "id") ?? Text(Property(l, "license"), "name"))
+                .OfType<string>().ToArray(),
+            FindRef("license") ?? licenses.Select(l => Text(Property(l, "license"), "url")).OfType<string>().FirstOrDefault(), FindRef("vcs"),
+            ReadDigests(Array(component, "hashes"), "alg", "content"), namesArchive));
+        foreach (var child in Array(component, "components"))
+            ReadCycloneDx(child, results, token);
     }
 
-    private Task<List<SbomComponent>> ParseSpdxAsync(string jsonContent)
+    private static SbomComponent ReadSpdx(JsonElement package, string? subject)
     {
-        var options = new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true
-        };
-
-        var document = JsonSerializer.Deserialize<SpdxDocument>(jsonContent, options);
-
-        if (document?.Packages == null)
-        {
-            _logger.LogWarning("No packages found in SPDX SBOM");
-            return Task.FromResult(new List<SbomComponent>());
-        }
-
-        var components = new List<SbomComponent>();
-
-        foreach (var package in document.Packages)
-        {
-            if (string.IsNullOrEmpty(package.Name))
-                continue;
-
-            var sbomComponent = new SbomComponent
-            {
-                Name = package.Name,
-                Version = package.VersionInfo ?? "unknown"
-            };
-
-            // Extract license information
-            // SPDX has multiple license fields, we prioritize licenseConcluded, then licenseDeclared
-            if (!string.IsNullOrEmpty(package.LicenseConcluded) &&
-                !package.LicenseConcluded.Equals("NOASSERTION", StringComparison.OrdinalIgnoreCase) &&
-                !package.LicenseConcluded.Equals("NONE", StringComparison.OrdinalIgnoreCase))
-            {
-                sbomComponent.Licenses.Add(package.LicenseConcluded);
-            }
-            else if (!string.IsNullOrEmpty(package.LicenseDeclared) &&
-                     !package.LicenseDeclared.Equals("NOASSERTION", StringComparison.OrdinalIgnoreCase) &&
-                     !package.LicenseDeclared.Equals("NONE", StringComparison.OrdinalIgnoreCase))
-            {
-                sbomComponent.Licenses.Add(package.LicenseDeclared);
-            }
-
-            // Also add licenses from files if no other license was found
-            if (sbomComponent.Licenses.Count == 0 && package.LicenseInfoFromFiles != null)
-            {
-                foreach (var license in package.LicenseInfoFromFiles)
-                {
-                    if (!string.IsNullOrEmpty(license) &&
-                        !license.Equals("NOASSERTION", StringComparison.OrdinalIgnoreCase) &&
-                        !license.Equals("NONE", StringComparison.OrdinalIgnoreCase))
-                    {
-                        sbomComponent.Licenses.Add(license);
-                    }
-                }
-            }
-
-            // Extract package URL and repository URL from external references
-            if (package.ExternalRefs != null)
-            {
-                // Look for package-manager reference (purl)
-                var purlRef = package.ExternalRefs
-                    .FirstOrDefault(r => r.ReferenceType?.Equals("purl", StringComparison.OrdinalIgnoreCase) == true
-                                        && r.ReferenceCategory?.Equals("PACKAGE-MANAGER", StringComparison.OrdinalIgnoreCase) == true);
-
-                if (purlRef?.ReferenceLocator != null)
-                {
-                    sbomComponent.PackageUrl = purlRef.ReferenceLocator;
-                }
-
-                // Look for VCS/repository URL
-                // SPDX 2.3: VCS references should have ReferenceCategory 'OTHER' and ReferenceType in known VCS types
-                var knownVcsTypes = new[] { "git", "svn", "hg", "bzr", "cvs" };
-                var vcsRef = package.ExternalRefs
-                    .FirstOrDefault(r => r.ReferenceCategory?.Equals("OTHER", StringComparison.OrdinalIgnoreCase) == true &&
-                                         r.ReferenceType != null &&
-                                         knownVcsTypes.Any(t => r.ReferenceType.Equals(t, StringComparison.OrdinalIgnoreCase)));
-
-                if (vcsRef?.ReferenceLocator != null)
-                {
-                    sbomComponent.RepositoryUrl = vcsRef.ReferenceLocator;
-                }
-                // Alternative: check downloadLocation for git/repository URLs
-                else if (!string.IsNullOrEmpty(package.DownloadLocation) &&
-                        IsRepositoryUrl(package.DownloadLocation))
-                {
-                    sbomComponent.RepositoryUrl = package.DownloadLocation;
-                }
-            }
-
-            components.Add(sbomComponent);
-        }
-
-        _logger.LogInformation("Parsed {Count} packages from SPDX SBOM", components.Count);
-        return Task.FromResult(components);
+        RequireObject(package);
+        var refs = Array(package, "externalRefs").ToArray();
+        var purl = refs.Where(r => Is(Text(r, "referenceType"), "purl") && Is(Text(r, "referenceCategory"), "PACKAGE-MANAGER"))
+            .Select(r => Text(r, "referenceLocator")).FirstOrDefault();
+        var vcs = refs.Where(r => Is(Text(r, "referenceCategory"), "OTHER") && Is(Text(r, "referenceType"), "git"))
+            .Select(r => Text(r, "referenceLocator")).FirstOrDefault() ?? Text(package, "downloadLocation");
+        var licenses = new[] { Text(package, "licenseConcluded"), Text(package, "licenseDeclared") }
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !Is(s, "NOASSERTION") && !Is(s, "NONE"))
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        if (licenses.Length == 0)
+            licenses = Array(package, "licenseInfoFromFiles")
+                .Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString())
+                .OfType<string>().Where(s => !Is(s, "NOASSERTION") && !Is(s, "NONE")).Distinct().ToArray();
+        var reference = Text(package, "SPDXID");
+        var isSubject = subject is not null && subject == reference && purl is null;
+        return new SbomComponent(Text(package, "name"), Text(package, "versionInfo"), purl, reference, licenses, null, vcs,
+            ReadDigests(Array(package, "checksums"), "algorithm", "checksumValue"), IsDocumentSubject: isSubject);
     }
 
-    /// <summary>
-    /// Checks if a URL is a valid repository URL from known Git hosting services
-    /// </summary>
-    private static bool IsRepositoryUrl(string url)
+    private static ComponentDigest[] ReadDigests(IEnumerable<JsonElement> items, string algorithmName, string valueName) =>
+        items.Select(item => new ComponentDigest(Text(item, algorithmName) ?? string.Empty, Text(item, valueName) ?? string.Empty)).ToArray();
+
+    private static bool Is(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    private static void RequireObject(JsonElement value)
     {
-        if (string.IsNullOrEmpty(url))
-            return false;
-
-        // Known Git hosting platforms
-        var gitHostingDomains = new[]
-        {
-            "github.com",
-            "gitlab.com",
-            "bitbucket.org",
-            "dev.azure.com",
-            "visualstudio.com",
-            "codeberg.org",
-            "gitea.com",
-            "sourceforge.net",
-            "launchpad.net"
-        };
-
-        // Check if URL host matches any known Git hosting domain
-        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-            gitHostingDomains.Any(domain =>
-                uri.Host.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
-                uri.Host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase)))
-            return true;
-
-        // Check for .git extension (common for self-hosted repositories)
-        if (url.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        // Check for git:// or git+https:// protocol
-        if (url.StartsWith("git://", StringComparison.OrdinalIgnoreCase) ||
-            url.StartsWith("git+https://", StringComparison.OrdinalIgnoreCase) ||
-            url.StartsWith("git+ssh://", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        return false;
+        if (value.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("SBOM record must be an object.");
     }
+    private static JsonElement Property(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) ? property : default;
+
+    private static string? Text(JsonElement value, string name) =>
+        Property(value, name) is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
+
+    private static IEnumerable<JsonElement> Array(JsonElement value, string name) => Property(value, name) switch
+    {
+        { ValueKind: JsonValueKind.Array } array => array.EnumerateArray(),
+        { ValueKind: JsonValueKind.Undefined } => [],
+        _ => throw new InvalidDataException($"SBOM property '{name}' must be an array.")
+    };
 }

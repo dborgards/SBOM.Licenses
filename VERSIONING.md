@@ -62,7 +62,7 @@ The GitHub Actions workflow (`.github/workflows/build-and-publish.yml`) runs on:
 
 #### Build Job (runs on all triggers)
 1. Checkout code with full history (required for MinVer)
-2. Setup .NET 8.0
+2. Setup .NET 10
 3. Restore dependencies
 4. Build in Release configuration
 5. Create NuGet package
@@ -153,3 +153,7 @@ Check:
 - [Semantic Versioning](https://semver.org/)
 - [GitHub Actions Documentation](https://docs.github.com/en/actions)
 - [NuGet Package Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/publish-a-package)
+
+## Migration from 1.4.x
+
+The new exporter requires .NET 10. Pass trusted settings with `--config`; the working-directory `appsettings.json` is no longer loaded automatically. Output filenames are now manifest-driven. Treat these changes as a major release, not a compatible patch. If squash-merging the associated PR, keep its `BREAKING CHANGE:` footer in the squash commit message.

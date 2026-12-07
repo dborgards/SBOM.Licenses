@@ -1,443 +1,75 @@
-# SBOM License Downloader
+# SBOM.Licenses
 
-[![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
-[![NuGet](https://img.shields.io/nuget/v/SBOM.Licenses.svg)](https://www.nuget.org/packages/SBOM.Licenses/)
-[![Build and Release](https://github.com/dborgards/SBOM.Licenses/actions/workflows/build-and-publish.yml/badge.svg)](https://github.com/dborgards/SBOM.Licenses/actions/workflows/build-and-publish.yml)
+Export license evidence for NuGet dependencies listed in **CycloneDX JSON** or **SPDX 2.x JSON**. The output contains license/notice files and a machine-readable manifest linking each file to its input component, source and SHA-256. It is not a license-policy or compliance decision.
 
-A .NET tool that automatically reads SBOM (Software Bill of Materials) files and downloads the contained license files from the original packages.
+## Install and use
 
-## Features
+The tool targets .NET 10 LTS. Use the .NET 10 SDK to install or build it.
 
-- ✅ Automatically reads SBOM files (CycloneDX and SPDX format support)
-- ✅ **GitHub API integration** - Downloads licenses directly from GitHub repositories (faster than NuGet)
-- ✅ Downloads licenses directly from NuGet packages
-- ✅ Supports direct license URLs
-- ✅ Smart file naming: `PackageName-Version.extension`
-- ✅ Configurable output directory
-- ✅ Preserves original file extensions (or uses `.txt` as fallback)
-- ✅ **Package exclusion patterns** - Skip framework packages (e.g., `Microsoft.*`, `System.*`)
-- ✅ Comprehensive logging
-- ✅ Configuration via `appsettings.json` or command-line arguments
-- ✅ Install globally as a .NET tool (like `cyclonedx`)
-
-## Requirements
-
-- **To build from source:** .NET 8.0 SDK or higher (.NET 10 SDK optional for `net10.0`).
-- **To run:** .NET 8+ or .NET 10 (install as global tool or run the built app).
-- The project multi-targets **net8.0** and **net10.0**.
-
-## Installation
-
-### Install as .NET Global Tool (Recommended)
-
-Once published to NuGet.org:
-
-```bash
+```sh
 dotnet tool install --global SBOM.Licenses
-```
-
-### Install from Source
-
-```bash
-# Clone repository
-git clone https://github.com/dborgards/SBOM.Licenses
-cd SBOM.Licenses
-
-# Build and pack
-cd src/SBOM.Licenses
-dotnet pack -c Release
-
-# Install locally
-dotnet tool install --global --add-source ./bin/Release SBOM.Licenses
-```
-
-### Update the Tool
-
-```bash
-dotnet tool update --global SBOM.Licenses
-```
-
-### Uninstall the Tool
-
-```bash
-dotnet tool uninstall --global SBOM.Licenses
-```
-
-## Usage
-
-### Basic Usage
-
-```bash
-# Download licenses from SBOM file
-sbom-licenses ./sbom.json
-
-# Specify custom output directory
 sbom-licenses ./sbom.json ./licenses
-
-# Use example SBOM
-sbom-licenses ./examples/example-sbom.json ./my-licenses
+sbom-licenses ./sbom.json ./licenses --strict
+sbom-licenses ./sbom.json ./licenses --strict --offline --config ./license-export.json
 ```
 
-### Configuration File
+Generate your SBOM separately from the project you intend to ship. Run restore first, then point the tool at the SBOM for that build. This is a .NET CLI tool, not an MSBuild task; invoke it in your pipeline before collecting the distribution artifacts. Use a fresh output directory for each release build. Copy only files listed in a complete manifest, not files matched by a wildcard.
 
-Create an `appsettings.json` in your working directory:
+## What counts as evidence
+
+1. A versioned `pkg:nuget/<id>@<version>` is authoritative for the lookup; the tool checks the matching `.nuspec` ID and version inside the package. NuGet's normalization rules apply. Unsupported ecosystems and PURL qualifiers are reported rather than silently mapped to NuGet. In non-strict mode only, an entry without a PURL can be tried by name/version, and its result is advisory.
+2. Source order: an explicitly configured directory of `.nupkg` files, NuGet's global packages folder, then an enabled remote feed. The global cache uses `NUGET_PACKAGES` or NuGet's user-level settings/default cache. A `NuGet.Config` in the SBOM directory or working directory does not redirect that cache. If restore uses a project-specific cache, set the same `NUGET_PACKAGES` for restore and export, or set an explicit trusted `PackageDirectory`. If a local file exists but has mismatched metadata, the tool reports an error instead of silently substituting a remote copy. In strict mode remote package downloads are disabled unless explicitly enabled. A public package with the same ID/version is not necessarily the exact binary used in a private restore.
+3. For `<license type="file">`, use the exact declared file in the ZIP. For `type="expression"`, keep the full SPDX expression and obtain standard license and exception texts from the configured directory or the pinned SPDX License List revision. `OR` remains a choice even though all alternatives are exported. Recognized packaged root license/notice files are preserved as applicable. A standard SPDX template does not supply missing package-specific copyright notices; review the manifest and distribution obligations separately. Custom expressions without resolvable text are not guessed.
+4. Without a declaration, recognized root license files are advisory. URLs from the SBOM are ignored by default. In non-strict mode you can explicitly allow HTTPS hosts or enable unversioned GitHub repository hints; those results are always advisory. Arbitrary URL redirects are not followed. Download size, timeout and parallelism are bounded.
+
+The reader checks the format at the root and visits nested CycloneDX components, including children of the metadata product. It does not treat the metadata product itself as a dependency. In SPDX, one explicitly described package with no PURL is reported as the document subject when other package rows exist; a sole row or ambiguous set of described packages is not dropped. Original SBOM license declarations are retained as input evidence, not silently equated with the package license. See [NuGet's license metadata documentation](https://learn.microsoft.com/en-us/nuget/reference/nuspec#license) and the [SPDX License List](https://spdx.org/licenses/).
+
+### Strict mode and the manifest
+
+`licenses.manifest.json` contains one row per SBOM component. Status is `resolved`, `advisory`, `excluded`, `subject`, or `unresolved`. It includes the reasons for non-resolution and the package SHA-256 where available. Manifest-relative filenames are safe and tied to the component identity and evidence source. A previous file counts only if it matches the freshly resolved bytes; strict mode does not overwrite differing output and rejects unrelated existing files.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Scan finished. In strict mode this also means at least one eligible component was found, every eligible component is resolved, and the output has no stale files. In non-strict mode inspect the manifest for advisory, excluded or empty results. |
+| 1 | Unresolved components or, in strict mode, a coverage/output failure. |
+| 2 | Invalid input/configuration, execution failure or cancellation. |
+
+When a CycloneDX component explicitly names a `.nupkg` via `bsi:component:filename`, the tool checks all supplied SHA-256/SHA-512 digests against the archive before reading its license. Otherwise, a checksum may refer to a different file (for example a DLL), so it is preserved without enforcing it by default. For SBOM producers that guarantee archive-level component hashes, set `AssumeComponentHashesAreNuGetArchiveDigests` in the trusted config. The manifest distinguishes verified, missing, unverified-scope and unsupported digests. Strict mode fails when the checksum scope is the NuGet archive and the SBOM supplies digests, but none is SHA-256 or SHA-512. An SBOM without a digest is still allowed. Use the original release artifact when the SBOM hashes it: the repository-signed NuGet.org download can have different bytes.
+
+An exclusion is explicit, never a successful resolution. The manifest is marked incomplete before processing starts and is replaced atomically. Treat `complete: true` as evidence that the tool resolved the configured scope, not as legal compliance.
+
+## Configuration
+
+Pass a **trusted** config file explicitly with `--config`. An ambient `appsettings.json` in the input repository is no longer loaded automatically. Positional paths override config paths. Example:
 
 ```json
 {
   "LicenseDownloader": {
-    "OutputDirectory": "./licenses",
-    "SbomPath": "./sbom.json",
-    "CreateOutputDirectoryIfNotExists": true,
-    "OverwriteExistingFiles": false,
-    "DefaultFileExtension": ".txt",
-    "ExcludedPackagePatterns": [
-      "Microsoft.*",
-      "System.*"
-    ],
-    "GitHubToken": "ghp_your_token_here"
+    "Strict": true,
+    "Offline": true,
+    "PackageDirectory": "./restored-nupkgs",
+    "SpdxTextDirectory": "./spdx-license-list-data",
+    "ExcludedPackagePatterns": [],
+    "MaxParallelism": 4
   }
 }
 ```
 
-Then run without arguments:
+- `PackageDirectory`: optional directory containing files named `id.normalized-version.nupkg` (lowercase, matching the NuGet cache convention).
+- `SpdxTextDirectory`: optional trusted SPDX License List Data checkout or copy with `text/<identifier>.txt`; use the [pinned revision](https://github.com/spdx/license-list-data/tree/31ba1a50e5397e00a304dbadc76531740e89ee48) for reproducibility. Offline mode does not download SPDX texts.
+- `Offline`: no HTTP calls. Strict mode by itself can still fetch pinned SPDX templates.
+- `NuGetServiceIndex`: optional HTTPS v3 index with an accessible `PackageBaseAddress/3.0.0` resource. Defaults to NuGet.org for enabled remote downloads. Add other trusted resource hosts to `AllowedHosts` when needed. For authenticated feeds, use the cache from your authenticated restore or supply the restored packages; the tool does not read or forward feed credentials.
+- `AllowRemotePackagesInStrictMode`: defaults to false. Enable only if the remote source is authoritative for the packages that shipped.
+- `AllowedHosts`: exact HTTPS host names, also opting in to non-strict direct license hints from those hosts.
+- `AllowRepositoryHints`: defaults to false. Optionally supply `GITHUB_TOKEN` for GitHub API requests. This token is only used for `api.github.com`.
+- `OutputDirectory`, `SbomPath`, `CreateOutputDirectoryIfNotExists` and `OverwriteExistingFiles` remain configurable. Overwrite applies only outside strict mode. Exclusions match package names with `*`/ `?`; no packages are excluded by default.
 
-```bash
-sbom-licenses
+## Develop
+
+```sh
+dotnet test SBOM.Licenses.slnx -c Release
+dotnet pack src/SBOM.Licenses -c Release -o artifacts
+python3 eng/smoke-test-tool.py artifacts
 ```
 
-## Configuration Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `OutputDirectory` | Target directory for downloaded licenses | `./licenses` |
-| `SbomPath` | Path to SBOM file | `./sbom.json` |
-| `CreateOutputDirectoryIfNotExists` | Automatically create output directory | `true` |
-| `OverwriteExistingFiles` | Overwrite existing files | `false` |
-| `DefaultFileExtension` | File extension for licenses without extension | `.txt` |
-| `ExcludedPackagePatterns` | List of package name patterns to exclude (supports wildcards `*` and `?`) | `["Microsoft.*", "System.*"]` |
-| `GitHubToken` | GitHub Personal Access Token for API requests (optional, can also be set via `GITHUB_TOKEN` environment variable) | `null` |
-
-### Package Exclusion Patterns
-
-You can exclude packages from license download using wildcard patterns. This is useful for framework packages that don't require separate license files:
-
-```json
-{
-  "LicenseDownloader": {
-    "ExcludedPackagePatterns": [
-      "Microsoft.*",           // Excludes all Microsoft.* packages
-      "System.*",              // Excludes all System.* packages
-      "MyCompany.Internal.*",  // Excludes internal packages
-      "Specific.Package"       // Excludes a specific package
-    ]
-  }
-}
-```
-
-**Supported wildcards:**
-- `*` - Matches any number of characters (e.g., `Microsoft.*` matches `Microsoft.Extensions.Logging`)
-- `?` - Matches a single character (e.g., `Test?.Package` matches `Test1.Package`)
-
-Pattern matching is **case-insensitive** and **culture-invariant**.
-
-### GitHub API Authentication
-
-To increase the GitHub API rate limit from 60 to 5,000 requests per hour, you can provide a Personal Access Token (PAT) in two ways:
-
-#### Option 1: Environment Variable (Recommended)
-
-```bash
-# Linux/macOS
-export GITHUB_TOKEN=ghp_your_token_here
-sbom-licenses ./sbom.json
-
-# Windows PowerShell
-$env:GITHUB_TOKEN="ghp_your_token_here"
-sbom-licenses ./sbom.json
-
-# Windows CMD
-set GITHUB_TOKEN=ghp_your_token_here
-sbom-licenses ./sbom.json
-```
-
-#### Option 2: Configuration File
-
-Add to your `appsettings.json`:
-
-```json
-{
-  "LicenseDownloader": {
-    "GitHubToken": "ghp_your_token_here"
-  }
-}
-```
-
-#### Creating a GitHub Personal Access Token
-
-1. Go to GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic)
-2. Click "Generate new token"
-3. Select scopes: **No scopes required** (public repository access only)
-4. Generate and copy the token
-5. Set it via environment variable or config file
-
-**Note:** The token does not require any special scopes since it's only used for reading public repository licenses via the GitHub API.
-
-## SBOM Format Support
-
-### CycloneDX (Fully Supported)
-
-The application supports CycloneDX SBOM files in JSON format:
-
-```json
-{
-  "bomFormat": "CycloneDX",
-  "specVersion": "1.4",
-  "components": [
-    {
-      "name": "Newtonsoft.Json",
-      "version": "13.0.3",
-      "purl": "pkg:nuget/Newtonsoft.Json@13.0.3",
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/JamesNK/Newtonsoft.Json"
-        }
-      ]
-    }
-  ]
-}
-```
-
-The `externalReferences` field with `type: "vcs"` enables GitHub API integration for faster license downloads.
-
-### SPDX (Fully Supported)
-
-The application fully supports SPDX 2.3 SBOM files in JSON format:
-
-```json
-{
-  "spdxVersion": "SPDX-2.3",
-  "dataLicense": "CC0-1.0",
-  "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "Example SPDX SBOM",
-  "documentNamespace": "https://example.org/sbom/example-1.0.0",
-  "packages": [
-    {
-      "SPDXID": "SPDXRef-Package-Newtonsoft.Json",
-      "name": "Newtonsoft.Json",
-      "versionInfo": "13.0.3",
-      "downloadLocation": "https://github.com/JamesNK/Newtonsoft.Json",
-      "licenseConcluded": "MIT",
-      "licenseDeclared": "MIT",
-      "externalRefs": [
-        {
-          "referenceCategory": "PACKAGE-MANAGER",
-          "referenceType": "purl",
-          "referenceLocator": "pkg:nuget/Newtonsoft.Json@13.0.3"
-        },
-        {
-          "referenceCategory": "OTHER",
-          "referenceType": "git",
-          "referenceLocator": "https://github.com/JamesNK/Newtonsoft.Json"
-        }
-      ]
-    }
-  ]
-}
-```
-
-**SPDX-specific features:**
-- Extracts licenses from `licenseConcluded`, `licenseDeclared`, or `licenseInfoFromFiles`
-- Automatically filters SPDX special values (`NOASSERTION`, `NONE`)
-- Supports package URLs (purl) via `externalRefs` with category `PACKAGE-MANAGER`
-- Extracts repository URLs from `externalRefs` with category `OTHER` and VCS types (git, svn, hg, bzr, cvs)
-- Falls back to `downloadLocation` for repository detection
-- Supports GitHub API integration via repository URLs
-
-## File Naming Convention
-
-Downloaded licenses are named according to this pattern:
-
-```
-{PackageName}-{Version}.{OriginalExtension}
-```
-
-Examples:
-- `Newtonsoft.Json-13.0.3.txt`
-- `System.Text.Json-8.0.0.md`
-- `Microsoft.Extensions.Logging-8.0.0.txt`
-
-If the original file has no extension, `.txt` is used (configurable).
-
-## Download Strategies
-
-The application attempts to find licenses in the following order:
-
-1. **GitHub API** - If a repository URL is specified in the SBOM's external references (type: `vcs`) and points to GitHub
-2. **Direct License URL** - If a license URL is specified in the SBOM
-3. **NuGet Package (via PURL)** - Extracts the license from the NuGet package (.nupkg)
-4. **NuGet Package (via Name)** - Attempts to find the package by name and version
-
-### GitHub API Integration
-
-When a package has a GitHub repository URL in the SBOM (via `externalReferences` with type `vcs`), the application will:
-- Call the GitHub API: `GET https://api.github.com/repos/{owner}/{repo}/license`
-- Decode the Base64-encoded license content
-- Use the actual license file from the repository (most authoritative source)
-- Extract SPDX license ID from the GitHub response
-
-**Benefits:**
-- ⚡ **Faster** than downloading and extracting .nupkg files (several MB)
-- 🎯 **More accurate** - Gets license directly from the source repository
-- ✅ **Up-to-date** - Repository license may be more current than last NuGet release
-
-**Rate Limits:**
-- Without token: 60 requests/hour
-- With GitHub Personal Access Token: 5,000 requests/hour
-
-**Supported URL formats:**
-- `https://github.com/owner/repo`
-- `https://github.com/owner/repo.git`
-- `git@github.com:owner/repo.git`
-- `github.com/owner/repo`
-
-### Within NuGet packages
-
-Within NuGet packages, the application searches for the following files:
-- `LICENSE`
-- `LICENSE.txt`
-- `LICENSE.md`
-- `License.txt`
-- `LICENCE`
-- `LICENCE.txt`
-- `COPYING`
-- `LICENSE-MIT`
-- `LICENSE-APACHE`
-
-## Example Output
-
-```
-SBOM License Downloader v1.0
-=====================================
-Configuration:
-  SBOM Path: ./sbom.json
-  Output Directory: ./licenses
-  Default Extension: .txt
-  Overwrite Existing: False
-  GitHub API: Enabled (with token)
-  Excluded Patterns: Microsoft.*, System.*
-
-=== Starting License Download Process ===
-SBOM Path: ./sbom.json
-Step 1: Reading SBOM...
-Detected CycloneDX format
-Parsed 50 components from CycloneDX SBOM
-Found 50 components in SBOM
-Excluded 25 packages based on configured patterns
-Processing 25 components (after exclusions)
-
-Step 2: Downloading licenses...
-Successfully retrieved license from GitHub: JamesNK/Newtonsoft.Json (SPDX: MIT)
-Saved license file: ./licenses/Newtonsoft.Json-13.0.3.txt
-Found license file in NuGet package: LICENSE.txt
-Saved license file: ./licenses/SomePackage-1.0.0.txt
-...
-
-=== Download Process Complete ===
-Total components: 50
-Excluded packages: 25
-Successful downloads: 23
-Failed downloads: 2
-Total files: 23, Total size: 145.32 KB
-
-=====================================
-Summary:
-  Total Components: 50
-  Excluded Packages: 25
-  Successful Downloads: 23
-  Failed Downloads: 2
-  Output Directory: ./licenses
-=====================================
-Process completed with errors
-```
-
-## Logging
-
-The application uses Microsoft.Extensions.Logging with configurable log levels in `appsettings.json`:
-
-```json
-{
-  "Logging": {
-    "LogLevel": {
-      "Default": "Information",
-      "System": "Warning",
-      "Microsoft": "Warning"
-    }
-  }
-}
-```
-
-Log Levels:
-- `Trace` - Very detailed, all details
-- `Debug` - Debug information
-- `Information` - Standard, important information
-- `Warning` - Warnings
-- `Error` - Errors
-- `Critical` - Critical errors
-
-## Generating SBOM Files
-
-To generate an SBOM file for your .NET project, you can use the following tools:
-
-### Using dotnet CLI (.NET 7+):
-
-```bash
-# Generate SBOM during build
-dotnet build /p:GenerateSBOM=true
-
-# SBOM will be saved in obj/Debug/net8.0/sbom/
-```
-
-### Using CycloneDX Tool:
-
-```bash
-# Install tool
-dotnet tool install --global CycloneDX
-
-# Generate SBOM
-dotnet CycloneDX ./YourProject.csproj -o ./sbom.json
-```
-
-## Troubleshooting
-
-### "SBOM file not found"
-- Check the path to your SBOM file
-- Use absolute or relative paths correctly
-
-### "Failed to download from NuGet"
-- Check your internet connection
-- Some packages don't include a license file in the package
-- Older package versions might not be available anymore
-
-### "No license file found in NuGet package"
-- The package doesn't contain a standard license file
-- Try specifying a license URL in the SBOM
-
-## License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-## Contributing
-
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details on how to contribute to this project.
-
-## Support
-
-For questions or issues, please open an issue on GitHub.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE).
