@@ -1,3 +1,10 @@
+## [2.0.1](https://github.com/dborgards/SBOM.Licenses/compare/v2.0.0...v2.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update NuGet libraries to 7.9.1 ([e0763ad](https://github.com/dborgards/SBOM.Licenses/commit/e0763ade6cd556b354d8c46e461154686c6c0b02))
+
 # [2.0.0](https://github.com/dborgards/SBOM.Licenses/compare/v1.4.0...v2.0.0) (2026-12-07)
 
 
